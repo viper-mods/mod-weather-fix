@@ -1,0 +1,7 @@
+# What the VIper marketplace needs to know about this mod. The version is the one in Cargo.toml.
+id = "weather-fix"
+dll = "viper_weather_fix.dll"
+name = "Dynamic Weather Fix"
+description = "Fixes GTA VI 1.0.2.1 getting stuck on permanent sunny days in freeroam using native smooth weather blending (SET_WEATHER_TYPE_OVERTIME) with a realistic Leonida Markov weather cycle (Sunny -> Partly Cloudy -> Overcast -> Tropical Rain -> Thunderstorm + Dawn/Night Fog), anti-stuck-sunny safeguard, and automatic pause during story missions & cutscenes."
+license = "GPL-3.0-or-later"
+abi = 2
