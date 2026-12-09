@@ -1,4 +1,4 @@
-//! Weather Fix (`viper_weather_fix` v0.1.1) — Native Dynamic Weather Fix for GTA VI (`1.0.2.1`).
+//! Weather Fix (`viper_weather_fix` v0.1.2) — Native Dynamic Weather Fix for GTA VI (`1.0.2.1`).
 //!
 //! Addresses the GTA VI `1.0.2.1` bug where freeroam weather gets stuck in the initial
 //! winter/sunny cycle (staying on sunny days indefinitely with no rain, storms, or fog).
@@ -16,7 +16,7 @@
 //!   showers, tropical rain, thunderstorms, or rare tropical storms — never jumping abruptly
 //!   from sunny skies straight to a storm, and with an anti-stuck-sunny safeguard so weather
 //!   never locks on sunny days. Rare coastal mist and fog form naturally at dawn/night.
-//! - **Standardized Mod Menu** (`Weather Fix v0.1.1` via `m.mod_menu(...)`):
+//! - **Standardized Mod Menu** (`Weather Fix v0.1.2` via `m.mod_menu(...)`):
 //!   Live weather readout, next transition countdown, mission/cutscene pause status, cycle
 //!   speed (`Realistic 15-30m` / `Normal 8-15m` / `Fast / Demo 2-4m`), climate presets
 //!   (`Leonida Balanced` / `Tropical Storm Season` / `Clear Coast`), plus one-click
@@ -46,7 +46,7 @@ use viper::{Flow, Game, Key, Mod, Result, TaskId};
 #[cfg(not(test))]
 viper::register!(register);
 
-const MOD_VERSION: &str = "0.1.1";
+const MOD_VERSION: &str = "0.1.2";
 
 /// Verified GTA VI 1.0.2.1 mission-flow controller script module hash (see `crates/viper-rt/src/script.rs`).
 /// Loaded while a story mission is active, unloaded in freeroam.
@@ -264,7 +264,7 @@ impl SharedState {
 }
 
 // ---------------------------------------------------------------------------
-// Standardized In-Game Mod Menu (`Weather Fix v0.1.1`)
+// Standardized In-Game Mod Menu (`Weather Fix v0.1.2`)
 // ---------------------------------------------------------------------------
 
 struct WeatherFixMenu {
