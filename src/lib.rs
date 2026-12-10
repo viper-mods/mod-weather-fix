@@ -46,7 +46,7 @@ use viper::{Flow, Game, Key, Mod, Result, TaskId};
 #[cfg(not(test))]
 viper::register!(register);
 
-const MOD_VERSION: &str = "0.1.2";
+const MOD_VERSION: &str = "0.1.3";
 
 /// Verified GTA VI 1.0.2.1 mission-flow controller script module hash (see `crates/viper-rt/src/script.rs`).
 /// Loaded while a story mission is active, unloaded in freeroam.
