@@ -1,6 +1,14 @@
-# Dynamic Weather Fix
+# Weather Fix (Story Seasons)
 
-Breaks the stuck-sunny weather in freeroam with a smooth Leonida/Vice City weather cycle that steps aside for story missions and cutscenes.
+Lets GTA VI's own weather system run on 1.0.2.1. The game picks each day's weather from the season
+of the story chapter reached, but on 1.0.2.1 it never leaves the first chapter's winter (mostly
+clear by design), so it looks stuck on sunny. This mod asks the game for the chapter's season
+through the game's own script command (`SET_SEASON_AND_CYCLE`, hash `0xA1AFF1EBFAAD1345`), once per
+chapter and after a load, only forward, never during missions or cutscenes. It makes no weather of
+its own.
+
+Credits: the chapter-to-season table is the one the game's season script uses, as found by the
+authors of the PS5 VI-Patch "Weather fix" (ZiZc3, TaPiOn-, idarius).
 
 A [VIper](https://github.com/viper-community/viper) mod for GTA VI. Install it from the mod store
 in the VIper launcher.

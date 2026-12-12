@@ -1,7 +1,7 @@
 # What the VIper marketplace needs to know about this mod. The version is the one in Cargo.toml.
 id = "weather-fix"
 dll = "viper_weather_fix.dll"
-name = "Dynamic Weather Fix"
-description = "Fixes GTA VI 1.0.2.1 getting stuck on permanent sunny days in freeroam using native smooth weather blending (SET_WEATHER_TYPE_OVERTIME) with a realistic Leonida Markov weather cycle (Sunny -> Partly Cloudy -> Overcast -> Tropical Rain -> Thunderstorm + Dawn/Night Fog), anti-stuck-sunny safeguard, and automatic pause during story missions & cutscenes."
+name = "Weather Fix (Story Seasons)"
+description = "Lets GTA VI's own weather system run on 1.0.2.1. The game picks every day's weather from the season of the story chapter you reached (winter, spring, summer, autumn, each with Rockstar's own day patterns), but on 1.0.2.1 it never leaves the first chapter's mostly-clear winter, so it looks stuck on sunny. This mod makes the season choice the game misses, through the same script command the game uses: once per new chapter and after a load, only forward, never over a season a mission picked, never during missions or cutscenes. The weather itself (which type each day, blends, rain, storms, missions' weather) is entirely the game's. Since v0.2.0 the mod no longer runs its own weather cycle. Formerly Dynamic Weather Fix."
 license = "GPL-3.0-or-later"
 abi = 2

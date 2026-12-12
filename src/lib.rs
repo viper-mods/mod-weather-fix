@@ -1,34 +1,24 @@
-//! Weather Fix (`viper_weather_fix` v0.1.2) — Native Dynamic Weather Fix for GTA VI (`1.0.2.1`).
+//! Weather Fix (`viper_weather_fix`): lets GTA VI's own weather system run on 1.0.2.1.
 //!
-//! Addresses the GTA VI `1.0.2.1` bug where freeroam weather gets stuck in the initial
-//! winter/sunny cycle (staying on sunny days indefinitely with no rain, storms, or fog).
+//! The game picks every in-game day's weather from the active cycle of the active season (winter,
+//! spring, summer, autumn), each cycle a list of day patterns Rockstar authored. Its scripts choose
+//! the season from the story chapter reached, but on 1.0.2.1 that choice is never made again when a
+//! new chapter starts, so a playthrough stays on the first chapter's winter (mostly clear skies by
+//! design) and its saves keep it. The game's own 1.0.2.2 notes: "Fixed an issue that resulted in
+//! the weather not changing for extended periods".
 //!
-//! ## How It Works (100% Native VIper APIs)
-//! - **Mission & Story Cutscene Respect** (`Respect Missions & Cutscenes: On` by default):
-//!   Detects active story missions (`MOD_CONTROLLER` `0xB63F_E7D7`) and active cutscenes
-//!   (`Game::cutscene_active`). While either is active, pauses completely so GTA VI's story
-//!   scripts own weather 100%. When freeroam resumes, waits a 5-second grace period, clears
-//!   any stuck sunny persist override, and gently resumes dynamic weather cycling.
-//! - **Realistic Leonida / Vice City Markov Weather Engine**:
-//!   Transitions smoothly step-by-step, driving the blend itself (`SET_CURR_WEATHER_STATE`) and
-//!   holding each finished weather (`Game::set_weather`) until the next transition, so the
-//!   game's stuck-sunny cycle can't take it back. Fair weather builds through clouds and overcast before
-//!   showers, tropical rain, thunderstorms, or rare tropical storms — never jumping abruptly
-//!   from sunny skies straight to a storm, and with an anti-stuck-sunny safeguard so weather
-//!   never locks on sunny days. Rare coastal mist and fog form naturally at dawn/night.
-//! - **Standardized Mod Menu** (`Weather Fix v0.1.2` via `m.mod_menu(...)`):
-//!   Live weather readout, next transition countdown, mission/cutscene pause status, cycle
-//!   speed (`Realistic 15-30m` / `Normal 8-15m` / `Fast / Demo 2-4m`), climate presets
-//!   (`Leonida Balanced` / `Tropical Storm Season` / `Clear Coast`), plus one-click
-//!   `Trigger Next Natural Transition Now` and `Clear Stuck Weather Override` actions.
-//!   All settings persist automatically via `Game::store()`.
+//! This mod makes the missing choice: every few seconds it reads the story flags and the active
+//! season through the game's own script commands, and when the chapter reached has a later season
+//! than the game is on, it asks the game for that season through the same command its scripts use
+//! (once per chapter, again after a load, only forward, never over a season a mission picked, never
+//! during a mission or cutscene). Which weather each day gets, how it blends, where it rains: all the
+//! game's own.
 
 #![cfg_attr(not(test), no_std)]
-#![cfg_attr(test, allow(dead_code))]
 
 extern crate alloc;
 
-mod model;
+mod season;
 
 use alloc::format;
 use alloc::rc::Rc;
@@ -36,464 +26,244 @@ use alloc::string::String;
 use alloc::vec;
 use core::cell::RefCell;
 
-use model::{
-    weather_hash_name, PauseReason, TickAction, WeatherEngine, WeatherKind, WeatherSettings,
-    BLEND_STEP_MS,
-};
+use season::{Ask, Look, Tracker};
+use viper::commands::Args;
 use viper::menu::{Event, Menu, MenuHandler, Page, Row};
-use viper::{Flow, Game, Key, Mod, Result, TaskId};
+use viper::{Flow, Game, Mod, Result, TaskId};
 
 #[cfg(not(test))]
 viper::register!(register);
 
-const MOD_VERSION: &str = "0.1.7";
+const MOD_VERSION: &str = env!("CARGO_PKG_VERSION");
 
-/// Verified GTA VI 1.0.2.1 mission-flow controller script module hash (see `crates/viper-rt/src/script.rs`).
-/// Loaded while a story mission is active, unloaded in freeroam.
-const MOD_CONTROLLER_HASH: u32 = 0xB63F_E7D7;
+/// The game's script commands used (handlers checked in this build's code).
+mod cmd {
+    /// `(u32 story flag) -> bool`.
+    pub const IS_STORY_FLAG_SET: u64 = 0x622C_67FF_3C2B_DB16;
+    /// `() -> u32`: the active season's name hash.
+    pub const GET_SEASON: u64 = 0xA8DE_A124_30B4_DBDA;
+    /// `() -> u32`: the active cycle's name hash.
+    pub const GET_SEASON_CYCLE: u64 = 0x3F3A_CBCC_0677_FAF4;
+    /// `(u32 season, u32 cycle)`: the command the game's scripts set the season with.
+    pub const SET_SEASON_AND_CYCLE: u64 = 0xA1AF_F1EB_FAAD_1345;
+}
 
-/// Periodic weather monitor tick interval (ms).
-const TICK_PERIOD_MS: u64 = 1_000;
-
-// Menu page & row indices.
+/// The story-mission controller script: loaded while a story mission runs.
+const MISSION_CONTROLLER: u32 = 0xB63F_E7D7;
+const LOOK_MS: u64 = 3_000;
 const PAGE_MAIN: u32 = 0;
 const ROW_ENABLED: usize = 0;
-const ROW_RESPECT_MISSIONS: usize = 1;
-const ROW_CYCLE_SPEED: usize = 2;
-const ROW_CLIMATE_PRESET: usize = 3;
-const ROW_NOTIFICATIONS: usize = 4;
-const ROW_TRIGGER_NOW: usize = 5;
-const ROW_CLEAR_OVERRIDE: usize = 6;
-// Read-only live status rows (indices 7..=9).
+const STORE_ENABLED: &str = "story_season";
 
-/// The blend the mod is driving: `SET_CURR_WEATHER_STATE(from, to, t)` moved along every
-/// [`BLEND_STEP_MS`] on the game's clock, then the target held with `Game::set_weather`.
-#[derive(Clone, Copy)]
-struct Anim {
-    from: u32,
-    to: u32,
-    start_ms: u64,
-    dur_ms: u64,
+struct State {
+    enabled: bool,
+    tracker: Tracker,
+    task: Option<TaskId>,
+    last: Look,
+    status: String,
 }
 
-struct SharedState {
-    engine: WeatherEngine,
-    tick_task: Option<TaskId>,
-    blend_task: Option<TaskId>,
-    anim: Option<Anim>,
-    now_ms: u64,
-}
-
-impl SharedState {
+impl State {
     fn new() -> Self {
-        Self {
-            engine: WeatherEngine::new(WeatherSettings::default(), 0x5649_5045_5257_5831, 0),
-            tick_task: None,
-            blend_task: None,
-            anim: None,
-            now_ms: 0,
-        }
+        State { enabled: true, tracker: Tracker::new(), task: None, last: Look::default(), status: String::from("waiting for the game") }
     }
+}
 
-    fn load_from_store(&mut self, g: &Game<'_>) {
-        let store = g.store();
-        self.engine.settings = WeatherSettings::from_lookup(|k| store.get(k));
-        if !self.engine.settings.enabled {
-            self.engine.pause_reason = PauseReason::Disabled;
-        }
-    }
+fn call_u32(g: &Game<'_>, hash: u64, args: &Args) -> Option<u32> {
+    // SAFETY: each command above takes exactly the arguments built for it and writes one slot.
+    unsafe { g.call_by_hash(hash, args, 1) }.map(|r| r.u32())
+}
 
-    fn save_to_store(&self, g: &Game<'_>) {
-        let store = g.store();
-        for (k, v) in self.engine.settings.to_store_pairs() {
-            let _ = store.set(k, v);
-        }
-    }
+fn flag_set(g: &Game<'_>, flag: u32) -> bool {
+    let mut a = Args::new();
+    a.u32(flag);
+    // SAFETY: (u32) -> bool.
+    unsafe { g.call_by_hash(cmd::IS_STORY_FLAG_SET, &a, 1) }.is_some_and(|r| r.bool())
+}
 
-    fn seed_from_world(&mut self, g: &Game<'_>) {
-        let (h, m, s) = g.clock_time();
+fn read_season(g: &Game<'_>) -> (u32, u32) {
+    let none = Args::new();
+    (call_u32(g, cmd::GET_SEASON, &none).unwrap_or(0), call_u32(g, cmd::GET_SEASON_CYCLE, &none).unwrap_or(0))
+}
+
+fn look(g: &Game<'_>) -> Look {
+    let (season, cycle) = read_season(g);
+    #[cfg(feature = "diag")]
+    if let Some(n) = g.store().get("diag_chapter").and_then(|v| v.trim().parse::<u8>().ok()) {
         let d = g.date();
-        let ws = g.weather_state();
-        let seed = ((d.year as u64) << 40)
-            ^ ((d.month as u64) << 32)
-            ^ ((d.day as u64) << 24)
-            ^ ((h as u64) << 16)
-            ^ ((m as u64) << 8)
-            ^ (s as u64)
-            ^ ((ws.from as u64) << 32)
-            ^ (ws.to as u64)
-            ^ 0xA5A5_5A5A_1234_5678;
-        self.engine.rng = model::Rng::new(seed);
-        if let Some(k) = WeatherKind::from_hash(ws.to).or_else(|| WeatherKind::from_hash(ws.from)) {
-            self.engine.current_known = k;
-        }
-        self.engine.reschedule(self.now_ms);
-    }
-
-    fn run_tick(&mut self, g: &Game<'_>) {
-        self.now_ms = self.now_ms.saturating_add(TICK_PERIOD_MS);
-        let in_mission = g.script(MOD_CONTROLLER_HASH).is_some();
-        let in_cutscene = g.cutscene_active();
-        let ws = g.weather_state();
-        let (hour, _, _) = g.clock_time();
-
-        let action = self
-            .engine
-            .tick(self.now_ms, in_mission, in_cutscene, ws.from, ws.to, hour);
-
-        match action {
-            TickAction::NoOp => {}
-            TickAction::ClearStuckOnResume => {
-                g.clear_weather();
-                let _ = g.set_rain_level(None);
-                let _ = g.set_snow_level(None);
-                viper::log!(
-                    "weather-fix: freeroam resumed after story/cutscene with stuck sunny weather — cleared persist"
-                );
-            }
-            TickAction::Hold { target } => {
-                self.anim = None;
-                match g.set_weather(target.hash()) {
-                    Ok(()) => viper::log!(
-                        "weather-fix: blend to {} finished (state {:#010x}/{:#010x}); holding it",
-                        target.name(),
-                        ws.from,
-                        ws.to
-                    ),
-                    Err(e) => viper::log!("weather-fix: holding {} failed: {e}", target.name()),
-                }
-            }
-            TickAction::BlendTo {
-                from,
-                target,
-                blend_seconds,
-            } => {
-                match self.start_blend(g, from, target, blend_seconds) {
-                    Ok(()) => {
-                        viper::log!(
-                            "weather-fix: blending to {} ({:#010x}) over {:.0}s (preset={}, speed={})",
-                            target.name(),
-                            target.hash(),
-                            blend_seconds,
-                            self.engine.settings.climate_preset.as_str(),
-                            self.engine.settings.cycle_speed.as_str(),
-                        );
-                        if self.engine.settings.notifications {
-                            let _ = g.notify(&format!("Weather shifting to {}", target.name()));
-                        }
-                    }
-                    Err(e) => {
-                        viper::log!(
-                            "weather-fix: blend_weather({}) failed: {e}",
-                            target.name()
-                        );
-                    }
-                }
-            }
-        }
-    }
-
-    /// Starts the mod-driven blend. Never clears the held weather first (that hands the weather
-    /// to the game's stuck cycle: an instant jump to Sunny).
-    fn start_blend(&mut self, g: &Game<'_>, from: u32, target: WeatherKind, seconds: f32) -> Result<()> {
-        // Nothing held yet: start from what the game's own cycle mostly shows (it may be mid-blend).
-        let from = if self.engine.held.is_none() {
-            let ws = g.weather_state();
-            if ws.blend < 0.5 { ws.from } else { ws.to }
-        } else {
-            from
+        let (h, m, _) = g.clock_time();
+        return Look {
+            chapter: season::STORY.iter().copied().find(|c| c.number == n),
+            season,
+            cycle,
+            minutes: season::clock_minutes(d.year, d.month, d.day, h, m),
+            busy: g.script(MISSION_CONTROLLER).is_some() || g.cutscene_active(),
         };
-        g.set_weather_state(from, target.hash(), 0.0)?;
-        self.anim = Some(Anim {
-            from,
-            to: target.hash(),
-            start_ms: g.now_ms(),
-            dur_ms: ((seconds * 1000.0) as u64).max(1),
-        });
+    }
+    let d = g.date();
+    let (h, m, _) = g.clock_time();
+    Look {
+        chapter: season::chapter(|f| flag_set(g, f)),
+        season,
+        cycle,
+        minutes: season::clock_minutes(d.year, d.month, d.day, h, m),
+        busy: g.script(MISSION_CONTROLLER).is_some() || g.cutscene_active(),
+    }
+}
+
+fn apply(g: &Game<'_>, ask: &Ask) {
+    let mut a = Args::new();
+    a.u32(ask.chapter.season).u32(ask.chapter.cycle);
+    // SAFETY: (u32 season, u32 cycle) -> nothing.
+    unsafe { g.call_by_hash(cmd::SET_SEASON_AND_CYCLE, &a, 0) };
+}
+
+#[cfg(feature = "diag")]
+fn diag(g: &Game<'_>, l: &Look) {
+    let ws = g.weather_state();
+    let types = g.weather_types();
+    let idx = |h: u32| types.iter().position(|t| t.0 == h).map_or(-1, |i| i as i32);
+    let d = g.date();
+    let (h, m, _) = g.clock_time();
+    viper::log!(
+        "diag {}-{:02}-{:02} {:02}:{:02} ch={} season={:#010x}/{:#010x} weather {}({:#010x}) -> {}({:#010x}) {:.2} busy={}",
+        d.year, d.month, d.day, h, m, l.chapter.map_or(0, |c| c.number), l.season, l.cycle,
+        idx(ws.from), ws.from, idx(ws.to), ws.to, ws.blend, l.busy
+    );
+}
+
+fn tick(st: &mut State, g: &Game<'_>) {
+    let l = look(g);
+    #[cfg(feature = "diag")]
+    {
+        diag(g, &l);
+        if let Some(ms) = g.store().get("diag_minute_ms").and_then(|v| v.trim().parse::<u32>().ok()) {
+            let _ = g.set_minute_length(ms);
+        }
+    }
+    st.last = l;
+    if !st.enabled {
+        return;
+    }
+    let Some(ask) = st.tracker.look(&l) else { return };
+    apply(g, &ask);
+    let (season, cycle) = read_season(g);
+    let took = st.tracker.after(&ask, season, cycle);
+    let d = g.date();
+    let (h, m, _) = g.clock_time();
+    let when = format!("{}-{:02}-{:02} {:02}:{:02}", d.year, d.month, d.day, h, m);
+    if took {
+        st.status = format!("{} set for chapter {} ({when})", season::season_name(season), ask.chapter.number);
+        st.last.season = season;
+        st.last.cycle = cycle;
+    }
+    viper::log!(
+        "weather-fix: chapter {} reached, season {} ({:#010x}/{:#010x}) -> {} ({:#010x}/{:#010x}) at {when}: {}",
+        ask.chapter.number,
+        season::season_name(ask.from_season),
+        ask.from_season,
+        ask.from_cycle,
+        season::season_name(ask.chapter.season),
+        ask.chapter.season,
+        ask.chapter.cycle,
+        if took { "taken" } else { "not taken, will retry" }
+    );
+}
+
+struct WeatherMenu {
+    st: Rc<RefCell<State>>,
+}
+
+impl WeatherMenu {
+    fn page(&self, g: &Game<'_>) -> Page {
+        let st = self.st.borrow();
+        let l = st.last;
+        let ws = g.weather_state();
+        let rows = vec![
+            Row::toggle("Story seasons", st.enabled).description(
+                "Lets the game move to the season of the story chapter you reached, as Rockstar intended. Off: the game's own (stuck) season stays.",
+            ),
+            Row::action("Chapter reached")
+                .detail(l.chapter.map_or(String::from("none yet"), |c| format!("{}", c.number))),
+            Row::action("Season").detail(String::from(season::season_name(l.season))).description(format!(
+                "The game's active season and cycle ({:#010x} / {:#010x}). Each day's weather comes from it.",
+                l.season, l.cycle
+            )),
+            Row::action("Weather now").detail(format!("{:#010x} -> {:#010x} ({:.0}%)", ws.from, ws.to, ws.blend * 100.0)),
+            Row::action("Last change").detail(st.status.clone()),
+        ];
+        Page::new(PAGE_MAIN, format!("Weather Fix v{MOD_VERSION}"), rows)
+    }
+}
+
+impl MenuHandler for WeatherMenu {
+    fn open(&mut self, g: &Game<'_>) -> Result<Page> {
+        Ok(self.page(g))
+    }
+
+    fn event(&mut self, g: &Game<'_>, menu: &mut Menu, event: Event) -> Result<()> {
+        if let Event::Selected { page: PAGE_MAIN, row: ROW_ENABLED } = event {
+            let on = {
+                let mut st = self.st.borrow_mut();
+                st.enabled = !st.enabled;
+                st.tracker = Tracker::new();
+                st.enabled
+            };
+            let _ = g.store().set(STORE_ENABLED, if on { "1" } else { "0" });
+            viper::log!("weather-fix: story seasons {}", if on { "on" } else { "off" });
+        }
+        self.tick(g, menu);
         Ok(())
     }
 
-    /// One blend step (every [`BLEND_STEP_MS`]).
-    fn step_blend(&mut self, g: &Game<'_>) {
-        let Some(a) = self.anim else { return };
-        if self.engine.pending.is_none() {
-            // Paused (story, disabled) or released: the blend is no longer ours to drive.
-            self.anim = None;
-            return;
-        }
-        let t = g.now_ms().saturating_sub(a.start_ms) as f32 / a.dur_ms as f32;
-        if t >= 1.0 {
-            // Hold it now; the engine's Hold on its next tick confirms (same weather, no change).
-            let _ = g.set_weather(a.to);
-            self.anim = None;
-        } else {
-            let _ = g.set_weather_state(a.from, a.to, t);
-        }
-    }
-
-    fn trigger_next_now(&mut self, g: &Game<'_>) -> Result<WeatherKind> {
-        let ws = g.weather_state();
-        let (hour, _, _) = g.clock_time();
-        let (target, blend_secs) = self.engine.trigger_now(self.now_ms, ws.to, hour);
-        let from = self.engine.pending.map_or(ws.to, |p| p.from);
-        self.start_blend(g, from, target, blend_secs)?;
-        viper::log!(
-            "weather-fix: manual natural transition -> {} ({:#010x}) over {:.0}s",
-            target.name(),
-            target.hash(),
-            blend_secs
-        );
-        let _ = g.notify(&format!(
-            "Weather Fix: blending to {} ({:.0}s)",
-            target.name(),
-            blend_secs
-        ));
-        Ok(target)
-    }
-
-    fn clear_stuck_override(&mut self, g: &Game<'_>) {
-        g.clear_weather();
-        let _ = g.set_rain_level(None);
-        let _ = g.set_snow_level(None);
-        self.engine.release();
-        self.anim = None;
-        self.engine.reschedule(self.now_ms);
-        viper::log!("weather-fix: cleared weather persist & rain/snow overrides");
-        let _ = g.notify("Weather Fix: cleared stuck weather override");
-    }
-}
-
-// ---------------------------------------------------------------------------
-// Standardized In-Game Mod Menu (`Weather Fix v0.1.2`)
-// ---------------------------------------------------------------------------
-
-struct WeatherFixMenu {
-    shared: Rc<RefCell<SharedState>>,
-}
-
-impl WeatherFixMenu {
-    fn build_page(&self, g: &Game<'_>) -> Page {
-        let st = self.shared.borrow();
-        let s = st.engine.settings;
-        let ws = g.weather_state();
-
-        let current_weather_detail = if ws.from == ws.to || ws.blend <= 0.01 {
-            String::from(weather_hash_name(ws.from))
-        } else if ws.blend >= 0.99 {
-            String::from(weather_hash_name(ws.to))
-        } else {
-            format!(
-                "{} -> {} ({:.0}%)",
-                weather_hash_name(ws.from),
-                weather_hash_name(ws.to),
-                ws.blend * 100.0
-            )
-        };
-
-        let countdown = st.engine.countdown_label(st.now_ms);
-        let status_label = st.engine.pause_reason.label();
-        let transitions = st.engine.transitions_applied;
-
-        let rows = vec![
-            Row::toggle("Dynamic Weather Fix", s.enabled).description(
-                "Breaks the GTA VI 1.0.2.1 stuck-sunny bug with smooth natural Leonida weather cycling.",
-            ),
-            Row::toggle("Respect Missions & Cutscenes", s.respect_missions).description(
-                "Pause automatically during story missions and cutscenes so Rockstar scripts own weather.",
-            ),
-            Row::action("Cycle Speed")
-                .detail(s.cycle_speed.label())
-                .description(
-                    "How often natural weather shifts occur. Use Fast / Demo (2-4 min) for quick testing.",
-                ),
-            Row::action("Climate Preset")
-                .detail(s.climate_preset.label())
-                .description(
-                    "Leonida Balanced (subtropical mix), Tropical Storm Season, or Clear Coast.",
-                ),
-            Row::toggle("Shift Notifications", s.notifications)
-                .description("Show a brief HUD notification whenever a scheduled weather shift begins."),
-            Row::action("Trigger Next Natural Transition Now").description(
-                "Immediately clear any stuck override and smoothly blend to the next natural weather.",
-            ),
-            Row::action("Clear Stuck Weather Override").description(
-                "Release any stuck persistent weather, rain, or snow override back to the game.",
-            ),
-            Row::action("Current Weather")
-                .detail(current_weather_detail)
-                .description("Live weather state reported by GTA VI (GET_CURR_WEATHER_STATE)."),
-            Row::action("Next Scheduled Transition")
-                .detail(countdown)
-                .description(format!(
-                    "Time remaining until next natural shift ({transitions} applied this session)."
-                )),
-            Row::action("Status")
-                .detail(status_label)
-                .description("Active in freeroam; automatically pauses during story missions & cutscenes."),
-        ];
-
-        Page::new(PAGE_MAIN, format!("Weather Fix v{MOD_VERSION}"), rows)
-    }
-
-    fn refresh(&self, g: &Game<'_>, menu: &mut Menu) {
-        let page = self.build_page(g);
+    fn tick(&mut self, g: &Game<'_>, menu: &mut Menu) {
+        let page = self.page(g);
         if let Some(cur) = menu.page_mut() {
             cur.set_rows(page.rows);
         }
     }
 }
 
-impl MenuHandler for WeatherFixMenu {
-    fn open(&mut self, g: &Game<'_>) -> Result<Page> {
-        Ok(self.build_page(g))
-    }
-
-    fn event(&mut self, g: &Game<'_>, menu: &mut Menu, event: Event) -> Result<()> {
-        if let Event::Selected { page: PAGE_MAIN, row } = event {
-            {
-                let mut st = self.shared.borrow_mut();
-                let now = st.now_ms;
-                match row {
-                    ROW_ENABLED => {
-                        st.engine.settings.enabled = !st.engine.settings.enabled;
-                        if st.engine.settings.enabled {
-                            st.engine.pause_reason = PauseReason::Active;
-                            st.engine.reschedule(now);
-                        } else {
-                            st.engine.pause_reason = PauseReason::Disabled;
-                            // Hand the weather back to the game.
-                            st.engine.release();
-                            st.anim = None;
-                            g.clear_weather();
-                        }
-                        st.save_to_store(g);
-                    }
-                    ROW_RESPECT_MISSIONS => {
-                        st.engine.settings.respect_missions = !st.engine.settings.respect_missions;
-                        st.save_to_store(g);
-                    }
-                    ROW_CYCLE_SPEED => {
-                        st.engine.settings.cycle_speed = st.engine.settings.cycle_speed.next();
-                        st.engine.reschedule(now);
-                        st.save_to_store(g);
-                    }
-                    ROW_CLIMATE_PRESET => {
-                        st.engine.settings.climate_preset = st.engine.settings.climate_preset.next();
-                        st.save_to_store(g);
-                    }
-                    ROW_NOTIFICATIONS => {
-                        st.engine.settings.notifications = !st.engine.settings.notifications;
-                        st.save_to_store(g);
-                    }
-                    ROW_TRIGGER_NOW => {
-                        let _ = st.trigger_next_now(g);
-                    }
-                    ROW_CLEAR_OVERRIDE => {
-                        st.clear_stuck_override(g);
-                    }
-                    _ => {}
-                }
-            }
-            self.refresh(g, menu);
-        }
-        Ok(())
-    }
-
-    fn tick(&mut self, g: &Game<'_>, menu: &mut Menu) {
-        self.refresh(g, menu);
-    }
-}
-
-// ---------------------------------------------------------------------------
-// Mod Registration
-// ---------------------------------------------------------------------------
-
 fn register(m: &mut Mod) {
     m.author("VIper Community");
     m.description(
-        "Native dynamic weather fix for GTA VI 1.0.2.1: breaks the stuck-sunny bug with smooth Leonida weather cycling while respecting missions and cutscenes.",
+        "Lets GTA VI's own weather run on 1.0.2.1: the game moves to the season of the story chapter you reached, as Rockstar designed it.",
     );
-
-    let shared = Rc::new(RefCell::new(SharedState::new()));
-
-    // Standardized Mod Menu (no hardcoded F# key; VIper Launcher assigns a free F5-F12 key).
-    m.mod_menu(WeatherFixMenu {
-        shared: Rc::clone(&shared),
-    });
-
-    // Optional unbound actions players can bind in Key Bindings if desired.
+    let st = Rc::new(RefCell::new(State::new()));
+    m.mod_menu(WeatherMenu { st: Rc::clone(&st) });
     {
-        let s = Rc::clone(&shared);
-        m.action("trigger_next_weather", Key::None, move |g| {
-            let _ = s.borrow_mut().trigger_next_now(g)?;
-            Ok(())
-        });
-    }
-    {
-        let s = Rc::clone(&shared);
-        m.action("clear_stuck_weather", Key::None, move |g| {
-            s.borrow_mut().clear_stuck_override(g);
-            Ok(())
-        });
-    }
-
-    // Start the periodic 1-second weather engine monitor once the player enters the world.
-    {
-        let s = Rc::clone(&shared);
+        let st = Rc::clone(&st);
         m.on_start(move |g| {
-            {
-                let mut st = s.borrow_mut();
-                st.load_from_store(g);
-                st.seed_from_world(g);
-                if let Some(old) = st.tick_task.take() {
-                    g.cancel(old);
-                }
+            let mut s = st.borrow_mut();
+            s.enabled = g.store().get(STORE_ENABLED).map_or(true, |v| v.trim() != "0");
+            s.tracker = Tracker::new();
+            if let Some(old) = s.task.take() {
+                g.cancel(old);
             }
-
-            let s_tick = Rc::clone(&s);
-            let task = g.every(TICK_PERIOD_MS, move |g| {
-                s_tick.borrow_mut().run_tick(g);
+            let st_tick = Rc::clone(&st);
+            s.task = Some(g.every(LOOK_MS, move |g| {
+                tick(&mut st_tick.borrow_mut(), g);
                 Ok(Flow::Continue)
-            });
-            let s_blend = Rc::clone(&s);
-            let blend_task = g.every(BLEND_STEP_MS, move |g| {
-                s_blend.borrow_mut().step_blend(g);
-                Ok(Flow::Continue)
-            });
-
-            {
-                let mut st = s.borrow_mut();
-                st.tick_task = Some(task);
-                if let Some(old) = st.blend_task.replace(blend_task) {
-                    g.cancel(old);
-                }
-                viper::log!(
-                    "weather-fix v{MOD_VERSION}: ready (enabled={}, respect_missions={}, speed={}, preset={})",
-                    st.engine.settings.enabled,
-                    st.engine.settings.respect_missions,
-                    st.engine.settings.cycle_speed.as_str(),
-                    st.engine.settings.climate_preset.as_str(),
-                );
-            }
+            }));
+            let l = look(g);
+            viper::log!(
+                "weather-fix v{MOD_VERSION}: ready (story seasons {}); chapter {}, season {} ({:#010x}/{:#010x})",
+                if s.enabled { "on" } else { "off" },
+                l.chapter.map_or(0, |c| c.number),
+                season::season_name(l.season),
+                l.season,
+                l.cycle
+            );
+            s.last = l;
             Ok(())
         });
     }
-
-    // Clean teardown on hot reload or unload.
     {
-        let s = Rc::clone(&shared);
+        let st = Rc::clone(&st);
         m.on_unload(move |g| {
-            let mut st = s.borrow_mut();
-            if let Some(task) = st.tick_task.take() {
-                g.cancel(task);
+            if let Some(t) = st.borrow_mut().task.take() {
+                g.cancel(t);
             }
-            if let Some(task) = st.blend_task.take() {
-                g.cancel(task);
-            }
-            if !st.engine.pause_reason.is_paused() {
-                g.clear_weather();
-            }
-            viper::log!("weather-fix v{MOD_VERSION}: unloaded cleanly");
             Ok(())
         });
     }

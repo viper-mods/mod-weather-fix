@@ -1,5 +1,25 @@
 # Changelog
 
+## v0.2.0
+
+- **Big change: the mod no longer makes its own weather.** The old Markov weather cycle (cycle
+  speed, climate presets, "trigger next transition") is gone. The game's own weather system now
+  runs, as Rockstar designed it.
+- **What was actually wrong:** GTA VI picks each day's weather from the season of the story
+  chapter you reached (winter, spring, summer, autumn, each with Rockstar's own day patterns). On
+  1.0.2.1 the game never moves to a new chapter's season, so a playthrough stays on the first
+  chapter's winter, which is mostly clear skies by design (that is the "stuck on sunny"). Saves keep
+  that winter too.
+- **The fix:** every few seconds the mod reads the chapter flags and the active season through the
+  game's own script commands, and when you have reached a chapter with a later season it asks the
+  game for that season with the same command the game's scripts use. Once per chapter and again
+  after a load, only forward, never over a season a mission chose, never during a mission or
+  cutscene.
+- Chapter 1 stays winter (that is the game's design: few rainy days). From chapter 2 on you get
+  spring, then summer and autumn, with more showers and storms the further you are.
+- The menu shows the chapter reached, the active season and the weather now, and has one switch
+  ("Story seasons", on by default).
+
 ## v0.1.8
 
 - **Fixed: double presses in mod menus.** With several mods installed, one tap of an arrow key,
