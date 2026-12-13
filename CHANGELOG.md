@@ -1,5 +1,17 @@
 # Changelog
 
+## v0.2.1
+
+- **Fixed: "Chapter reached" showing "none yet" on loaded saves.** v0.2.0 queried chapter progress
+  through script command `0x622C67FF3C2BDB16`, which is actually a destructive flag-removal command
+  (it deletes script- and save-loaded flags from the active story-flag table on the first match).
+  The mod now uses the read-only lookup command `0xD0D3FDB70A5FEE95`, so chapter flags stay intact
+  across every check and save reload.
+- **Immediate refresh on menu open and save reloads:** opening the Weather Fix menu now polls the
+  current chapter and season immediately, reloading a save through a weather unload re-checks the
+  chapter even at a nearby in-game time, and saves that already hold a chapter's exact season/cycle
+  pair without flags still report that chapter.
+
 ## v0.2.0
 
 - **Big change: the mod no longer makes its own weather.** The old Markov weather cycle (cycle

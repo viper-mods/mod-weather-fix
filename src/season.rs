@@ -51,6 +51,21 @@ pub fn chapter(is_set: impl Fn(u32) -> bool) -> Option<Chapter> {
     STORY.iter().copied().find(|c| is_set(c.flag))
 }
 
+/// The story chapter that owns `(season, cycle)`, if any.
+pub fn chapter_from_season(season: u32, cycle: u32) -> Option<Chapter> {
+    STORY.iter().copied().find(|c| c.season == season && c.cycle == cycle)
+}
+
+/// Detects the chapter reached: prefers the furthest active story flag, and falls back to an exact
+/// `(season, cycle)` match in [`STORY`] if no flags are set (for example, a save previously written
+/// after v0.2.0 cleared the chapter flags while already on a chapter's season/cycle).
+///
+/// Returns `None` before chapter 1 (startup default winter uses a cycle not in [`STORY`]) and for
+/// non-story cycles when no story flag is set.
+pub fn detect_chapter(is_set: impl Fn(u32) -> bool, season: u32, cycle: u32) -> Option<Chapter> {
+    chapter(is_set).or_else(|| chapter_from_season(season, cycle))
+}
+
 /// Where a season and cycle stand in the story: the chapter number whose pair it is, 0 for the
 /// game's start-up default (winter, any other cycle), `None` for a pair the chapters don't use
 /// (a mission's own season, say), which is never replaced.
@@ -112,6 +127,9 @@ impl Tracker {
     /// don't use (one a mission or activity picked), and never while a mission or cutscene runs.
     pub fn look(&mut self, l: &Look) -> Option<Ask> {
         if l.season == 0 || l.cycle == 0 {
+            // Weather data unloaded (boot or mid-session save reload): treat the next loaded look
+            // as fresh so a reload into the same chapter at a similar clock time still re-checks.
+            self.seen = false;
             return None; // weather data not loaded yet
         }
         let number = l.chapter.map_or(0, |c| c.number);
@@ -275,5 +293,138 @@ mod tests {
         assert_eq!(story_rank(WINTER, 0xd74c_17e3), Some(1));
         assert_eq!(story_rank(WINTER, WINTER_DEFAULT), Some(0));
         assert_eq!(story_rank(SUMMER, 0x968b_63d3), None);
+    }
+
+    #[test]
+    fn detects_every_chapter_cumulative_and_single_flag() {
+        // Chapters 1..=5 in STORY are stored latest-first (index 4 is ch 1, index 0 is ch 5).
+        for ch_num in 1u8..=5 {
+            let expected = STORY.iter().copied().find(|c| c.number == ch_num).unwrap();
+            // Only this chapter's flag set.
+            assert_eq!(
+                detect_chapter(|f| f == expected.flag, WINTER, WINTER_DEFAULT),
+                Some(expected),
+                "single flag for chapter {ch_num}"
+            );
+            // All flags 1..=ch_num set cumulatively, game stuck on chapter 1 winter.
+            let cum_flags: [u32; 5] = [
+                STORY[4].flag,
+                STORY[3].flag,
+                STORY[2].flag,
+                STORY[1].flag,
+                STORY[0].flag,
+            ];
+            let active = &cum_flags[..ch_num as usize];
+            assert_eq!(
+                detect_chapter(|f| active.contains(&f), WINTER, 0xd74c_17e3),
+                Some(expected),
+                "cumulative flags 1..={ch_num}"
+            );
+        }
+    }
+
+    #[test]
+    fn fallback_from_season_cycle_when_flags_missing() {
+        // No flags set + startup default winter -> None (pre-chapter 1 / prologue).
+        assert_eq!(detect_chapter(|_| false, WINTER, 0xb0dc_b669), None);
+        assert_eq!(detect_chapter(|_| false, WINTER, WINTER_DEFAULT), None);
+        // No flags set + unloaded weather -> None.
+        assert_eq!(detect_chapter(|_| false, 0, 0), None);
+        // No flags set + mission-only cycle -> None (must not falsely claim a chapter).
+        assert_eq!(detect_chapter(|_| false, SUMMER, 0x968b_63d3), None);
+        // No flags set + exact chapter (season, cycle) pair -> recovers that chapter cleanly.
+        for c in STORY {
+            assert_eq!(detect_chapter(|_| false, c.season, c.cycle), Some(c));
+            // And Tracker must not re-ask when already on that chapter's season/cycle.
+            let mut t = Tracker::new();
+            assert_eq!(t.look(&Look { chapter: Some(c), season: c.season, cycle: c.cycle, minutes: 100, busy: false }), None);
+        }
+        // Story flag always overrides active season/cycle (e.g. ch 3 flag while on ch 1 winter or mission summer).
+        let ch3 = STORY[2];
+        assert_eq!(detect_chapter(|f| f == ch3.flag, WINTER, 0xd74c_17e3), Some(ch3));
+        assert_eq!(detect_chapter(|f| f == ch3.flag, SUMMER, 0x968b_63d3), Some(ch3));
+    }
+
+    #[test]
+    fn startup_boot_then_chapter_three_save_load_applies_spring() {
+        let mut t = Tracker::new();
+        // 1. Loading screen before save restores: no flags, startup default winter.
+        let boot = Look {
+            chapter: detect_chapter(|_| false, WINTER, 0xb0dc_b669),
+            season: WINTER,
+            cycle: 0xb0dc_b669,
+            minutes: 100,
+            busy: false,
+        };
+        assert_eq!(boot.chapter, None);
+        assert_eq!(t.look(&boot), None);
+
+        // 2. Chapter 3 save finishes loading while intro/load script has busy=true; stuck on ch 1 winter.
+        let ch3_flags = [STORY[4].flag, STORY[3].flag, STORY[2].flag];
+        let loading_world = Look {
+            chapter: detect_chapter(|f| ch3_flags.contains(&f), WINTER, 0xd74c_17e3),
+            season: WINTER,
+            cycle: 0xd74c_17e3,
+            minutes: 500,
+            busy: true,
+        };
+        assert_eq!(loading_world.chapter.map(|c| c.number), Some(3));
+        assert_eq!(t.look(&loading_world), None);
+
+        // 3. Multiple ticks while busy=true: chapter stays 3, waits for busy=false.
+        assert_eq!(t.look(&Look { minutes: 501, ..loading_world }), None);
+
+        // 4. Control handed to player (busy=false): immediately asks for chapter 3 Spring.
+        let ready = Look { minutes: 502, busy: false, ..loading_world };
+        let ask = t.look(&ready).expect("should apply chapter 3 spring");
+        assert_eq!(ask.chapter.number, 3);
+        assert_eq!((ask.chapter.season, ask.chapter.cycle), (SPRING, 0x6f9d_6d8a));
+        assert!(t.after(&ask, SPRING, 0x6f9d_6d8a));
+
+        // 5. Subsequent ticks stay on chapter 3 with no redundant asks.
+        for m in 503..510 {
+            assert_eq!(
+                t.look(&Look {
+                    chapter: detect_chapter(|f| ch3_flags.contains(&f), SPRING, 0x6f9d_6d8a),
+                    season: SPRING,
+                    cycle: 0x6f9d_6d8a,
+                    minutes: m,
+                    busy: false,
+                }),
+                None
+            );
+        }
+    }
+
+    #[test]
+    fn manual_save_reload_across_chapters_and_same_chapter_via_unload() {
+        let mut t = Tracker::new();
+        // Start in Chapter 3 with Spring already applied.
+        assert_eq!(t.look(&look(Some(2), SPRING, 0x6f9d_6d8a, 1000, false)), None);
+
+        // Manual load of a Chapter 4 save (stuck on ch 1 winter) -> immediately applies Summer.
+        let ask4 = t.look(&look(Some(1), WINTER, 0xd74c_17e3, 1002, false)).expect("ch4 summer");
+        assert_eq!(ask4.chapter.number, 4);
+        assert_eq!((ask4.chapter.season, ask4.chapter.cycle), (SUMMER, 0xe402_eeea));
+        assert!(t.after(&ask4, SUMMER, 0xe402_eeea));
+
+        // Manual load of an earlier Chapter 2 save (stuck on ch 1 winter) -> chapter changed (4 -> 2), applies ch2 Spring.
+        let ask2 = t.look(&look(Some(3), WINTER, 0xd74c_17e3, 1004, false)).expect("ch2 spring");
+        assert_eq!(ask2.chapter.number, 2);
+        assert_eq!((ask2.chapter.season, ask2.chapter.cycle), (SPRING, 0x011c_fbc6));
+        assert!(t.after(&ask2, SPRING, 0x011c_fbc6));
+
+        // Manual reload of the SAME Chapter 2 save at a nearby clock time (+4 min, <= JUMP_MINUTES),
+        // going through a loading screen where weather data momentarily unloads (0, 0).
+        assert_eq!(t.look(&look(None, 0, 0, 1005, false)), None);
+        let ask2_again = t.look(&look(Some(3), WINTER, 0xd74c_17e3, 1008, false)).expect("re-asks after unload");
+        assert_eq!(ask2_again.chapter.number, 2);
+        assert!(t.after(&ask2_again, SPRING, 0x011c_fbc6));
+
+        // Manual load of a Chapter 5 / endgame save (stuck on ch 1 winter) -> applies Autumn.
+        let ask5 = t.look(&look(Some(0), WINTER, 0xd74c_17e3, 1010, false)).expect("ch5 autumn");
+        assert_eq!(ask5.chapter.number, 5);
+        assert_eq!((ask5.chapter.season, ask5.chapter.cycle), (AUTUMN, 0xb0f3_4e0c));
+        assert!(t.after(&ask5, AUTUMN, 0xb0f3_4e0c));
     }
 }

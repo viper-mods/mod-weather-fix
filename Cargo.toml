@@ -1,7 +1,7 @@
 [package]
 name = "viper-weather-fix"
 description = "Lets GTA VI 1.0.2.1 run its own weather: the game moves to the season of the story chapter reached, through its own script command."
-version = "0.2.0"
+version = "0.2.1"
 edition = "2021"
 license = "GPL-3.0-or-later"
 publish = false

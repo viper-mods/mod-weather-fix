@@ -38,8 +38,9 @@ const MOD_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 /// The game's script commands used (handlers checked in this build's code).
 mod cmd {
-    /// `(u32 story flag) -> bool`.
-    pub const IS_STORY_FLAG_SET: u64 = 0x622C_67FF_3C2B_DB16;
+    /// `(u32 story flag) -> bool`: read-only lookup in the active story-flag table.
+    /// (Note: `0x622C_67FF_3C2B_DB16` removes script/save-loaded flags on match.)
+    pub const IS_STORY_FLAG_SET: u64 = 0xD0D3_FDB7_0A5F_EE95;
     /// `() -> u32`: the active season's name hash.
     pub const GET_SEASON: u64 = 0xA8DE_A124_30B4_DBDA;
     /// `() -> u32`: the active cycle's name hash.
@@ -103,7 +104,7 @@ fn look(g: &Game<'_>) -> Look {
     let d = g.date();
     let (h, m, _) = g.clock_time();
     Look {
-        chapter: season::chapter(|f| flag_set(g, f)),
+        chapter: season::detect_chapter(|f| flag_set(g, f), season, cycle),
         season,
         cycle,
         minutes: season::clock_minutes(d.year, d.month, d.day, h, m),
@@ -125,9 +126,17 @@ fn diag(g: &Game<'_>, l: &Look) {
     let idx = |h: u32| types.iter().position(|t| t.0 == h).map_or(-1, |i| i as i32);
     let d = g.date();
     let (h, m, _) = g.clock_time();
+    let flags: [u8; 5] = [
+        flag_set(g, season::STORY[4].flag) as u8,
+        flag_set(g, season::STORY[3].flag) as u8,
+        flag_set(g, season::STORY[2].flag) as u8,
+        flag_set(g, season::STORY[1].flag) as u8,
+        flag_set(g, season::STORY[0].flag) as u8,
+    ];
     viper::log!(
-        "diag {}-{:02}-{:02} {:02}:{:02} ch={} season={:#010x}/{:#010x} weather {}({:#010x}) -> {}({:#010x}) {:.2} busy={}",
-        d.year, d.month, d.day, h, m, l.chapter.map_or(0, |c| c.number), l.season, l.cycle,
+        "diag {}-{:02}-{:02} {:02}:{:02} ch={} flags={:?} season={}({:#010x}/{:#010x}) weather {}({:#010x}) -> {}({:#010x}) {:.2} busy={}",
+        d.year, d.month, d.day, h, m, l.chapter.map_or(0, |c| c.number), flags,
+        season::season_name(l.season), l.season, l.cycle,
         idx(ws.from), ws.from, idx(ws.to), ws.to, ws.blend, l.busy
     );
 }
@@ -198,6 +207,7 @@ impl WeatherMenu {
 
 impl MenuHandler for WeatherMenu {
     fn open(&mut self, g: &Game<'_>) -> Result<Page> {
+        tick(&mut self.st.borrow_mut(), g);
         Ok(self.page(g))
     }
 
@@ -245,7 +255,8 @@ fn register(m: &mut Mod) {
                 tick(&mut st_tick.borrow_mut(), g);
                 Ok(Flow::Continue)
             }));
-            let l = look(g);
+            tick(&mut s, g);
+            let l = s.last;
             viper::log!(
                 "weather-fix v{MOD_VERSION}: ready (story seasons {}); chapter {}, season {} ({:#010x}/{:#010x})",
                 if s.enabled { "on" } else { "off" },
@@ -254,7 +265,6 @@ fn register(m: &mut Mod) {
                 l.season,
                 l.cycle
             );
-            s.last = l;
             Ok(())
         });
     }
@@ -266,5 +276,17 @@ fn register(m: &mut Mod) {
             }
             Ok(())
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::cmd;
+
+    #[test]
+    fn story_flag_query_uses_read_only_native() {
+        // 0xD0D3_FDB7_0A5F_EE95 is the read-only lookup; 0x622C_67FF_3C2B_DB16 removes flags on match.
+        assert_eq!(cmd::IS_STORY_FLAG_SET, 0xD0D3_FDB7_0A5F_EE95);
+        assert_ne!(cmd::IS_STORY_FLAG_SET, 0x622C_67FF_3C2B_DB16);
     }
 }
