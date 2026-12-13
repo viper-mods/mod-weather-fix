@@ -34,3 +34,10 @@ Don't edit `.github/` or `CODEOWNERS`: they come from the VIper template.
 ## License
 
 GPL-3.0-or-later. See `LICENSE`.
+
+## Credits
+
+- **bobinson** (`@sirbobinson`, [Discord](https://discord.com/users/733819417489702973)) — original Weather Fix request & testing
+- **MJRDBAGJINX** (`@mjrdbagjinx`, [Discord](https://discord.com/users/197614091471290368)) — weather cycle testing & feedback
+- **KingSupremeLIVE!** (`@djkingsupremelive`, [Discord](https://discord.com/users/831270003100614739)) — Weather Changer request
+- **YashSwaraj** ([GitHub](https://github.com/YashSwaraj)) — bug report (#1)
